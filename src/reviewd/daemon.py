@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import functools
 import logging
 import os
@@ -12,6 +13,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from typing import TextIO
 
 import click
 import httpx
@@ -64,24 +66,20 @@ def _get_pid_lock_path(state_db_path: str) -> Path:
     return Path(state_db_path).parent / 'reviewd.pid'
 
 
-def _acquire_pid_lock(lock_path: Path):
-    if lock_path.exists():
-        try:
-            old_pid = int(lock_path.read_text().strip())
-            os.kill(old_pid, 0)
-            logger.error('Another watch process is already running (pid %d)', old_pid)
-            raise SystemExit(1)
-        except (ValueError, ProcessLookupError):
-            logger.info('Removing stale pid lock (pid gone)')
-        except PermissionError:
-            logger.error('Another watch process is already running (pid lock exists)')
-            raise SystemExit(1) from None
+def _acquire_pid_lock(lock_path: Path) -> TextIO:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path.write_text(str(os.getpid()))
-
-
-def _release_pid_lock(lock_path: Path):
-    lock_path.unlink(missing_ok=True)
+    lock_file = lock_path.open('a+')
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_file.seek(0)
+        logger.error('Another watch process is already running (pid %s)', lock_file.read().strip())
+        lock_file.close()
+        raise SystemExit(1) from None
+    lock_file.truncate(0)
+    lock_file.write(str(os.getpid()))
+    lock_file.flush()
+    return lock_file
 
 
 def _format_elapsed(elapsed: int, timeout: int = DEFAULT_TIMEOUT) -> str:
@@ -338,7 +336,7 @@ def run_poll_loop(
 
     state_db = StateDB(global_config.state_db)
     lock_path = _get_pid_lock_path(global_config.state_db)
-    _acquire_pid_lock(lock_path)
+    lock_file = _acquire_pid_lock(lock_path)
 
     poll_interval = global_config.poll_interval_seconds
     total_repos = len(global_config.repos)
@@ -475,7 +473,7 @@ def run_poll_loop(
             executor.shutdown(wait=False, cancel_futures=True)
         _status('', clear=True)
         _restore_terminal()
-        _release_pid_lock(lock_path)
+        lock_file.close()
         state_db.close()
 
 
